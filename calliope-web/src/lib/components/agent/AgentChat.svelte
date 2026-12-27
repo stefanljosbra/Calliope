@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { AgentMessage, Job } from '$lib/api';
-	import { assetUrl } from '$lib/api';
+	import { agentApi, assetUrl } from '$lib/api';
 	import type { WorkflowMention } from '$lib/agentComposer';
 	import AgentToolCard from './AgentToolCard.svelte';
 	import AgentArtifactCard, { type ArtifactJob } from './AgentArtifactCard.svelte';
@@ -28,6 +28,10 @@
 		onSuggestion?: (prompt: string) => void;
 		/** Called with an option's label + scope when a question-card option is clicked. */
 		onAnswer?: (option: string, scope: string, questionSeq: number) => void;
+		/** Session that owns a generation review card. */
+		sessionId?: number | null;
+		/** Called after the user presses Generate on a review card. */
+		onReviewed?: (summary: string) => void;
 	}
 
 	let {
@@ -41,6 +45,8 @@
 		loading = false,
 		onSuggestion,
 		onAnswer,
+		sessionId = null,
+		onReviewed,
 	}: Props = $props();
 
 	let listEl = $state<HTMLDivElement | null>(null);
@@ -56,7 +62,7 @@
 
 	// Tool results that enqueue render jobs expose their job ids — these render
 	// as inline artifact cards (Playground-style) that track live job status.
-	const ENQUEUE_TOOLS = new Set(['enqueue_asset_jobs', 'enqueue_video_jobs', 'run_workflow']);
+	const ENQUEUE_TOOLS = new Set(['enqueue_asset_jobs', 'enqueue_video_jobs']);
 	const jobsById = $derived(new Map((jobs ?? []).map((j) => [j.id, j])));
 
 	/** Later tool results (wait_for_jobs) often have the finished status + paths. */
@@ -158,6 +164,105 @@
 		return null;
 	});
 
+	interface ReviewMedia {
+		id: number;
+		entity: 'character' | 'location' | 'item' | 'clip' | 'canvas_node';
+		name: string;
+		prompt: string;
+		images?: string[];
+		audios?: string[];
+		videos?: string[];
+	}
+
+	interface OpenReview {
+		messageId: number;
+		kind: 'image' | 'video' | 'canvas';
+		items: ReviewMedia[];
+	}
+
+	const openReview = $derived.by<OpenReview | null>(() => {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const m = messages[i];
+			if (m.role === 'user') return null;
+			if (m.role !== 'tool' || !m.tool_result) continue;
+			const result = m.tool_result as {
+				awaiting_review?: boolean;
+				review?: { kind?: string; items?: ReviewMedia[] };
+			};
+			const items = result.review?.items;
+			if (result.awaiting_review && Array.isArray(items) && items.length > 0) {
+				const kind = result.review?.kind;
+				return {
+					messageId: m.id,
+					// 'canvas' must survive: a sandbox review confirmed as 'image' is
+					// rejected by the server ("This chat is not linked to a project").
+					kind: kind === 'video' ? 'video' : kind === 'canvas' ? 'canvas' : 'image',
+					items,
+				};
+			}
+		}
+		return null;
+	});
+
+	let reviewDrafts = $state<Record<string, string>>({});
+	let reviewBusy = $state(false);
+	let reviewError = $state('');
+	let reviewSentKey = $state<string | null>(null);
+
+	// Stable across the live→persisted id renumbering (appended rows carry DB
+	// ids, a refetched transcript carries negative derived ids), yet distinct
+	// for a LATER review of the same card(s): the occurrence index counts
+	// awaiting-review rows, so re-reviewing node N after an earlier N review
+	// gets a new key and its card still renders.
+	function reviewIdentity(review: OpenReview): string {
+		const items = review.items.map((item) => `${item.entity}:${item.id}`).join('|');
+		let occurrence = 0;
+		for (const m of messages) {
+			if (m.role !== 'tool' || !m.tool_result) continue;
+			const result = m.tool_result as { awaiting_review?: boolean; confirmed?: boolean };
+			// Count every review row, confirmed or still open, so the index
+			// does not shift when a transcript refetch flips a row to confirmed.
+			if (!result.awaiting_review && !result.confirmed) continue;
+			occurrence += 1;
+			if (m.id === review.messageId) break;
+		}
+		return `${occurrence}:${items}`;
+	}
+
+	function reviewKey(item: ReviewMedia): string {
+		return `${item.entity}:${item.id}`;
+	}
+
+	function reviewPrompt(item: ReviewMedia): string {
+		return reviewDrafts[reviewKey(item)] ?? item.prompt ?? '';
+	}
+
+	function setReviewPrompt(item: ReviewMedia, value: string) {
+		reviewDrafts = { ...reviewDrafts, [reviewKey(item)]: value };
+	}
+
+	async function confirmReview() {
+		if (!openReview || sessionId == null || reviewBusy) return;
+		reviewBusy = true;
+		reviewError = '';
+		try {
+			const result = await agentApi.confirmReview(sessionId, {
+				kind: openReview.kind,
+				items: openReview.items.map((item) => ({
+					id: item.id,
+					entity: item.entity,
+					prompt: reviewPrompt(item).trim(),
+				})),
+			});
+			reviewSentKey = reviewIdentity(openReview);
+			onReviewed?.(`Queued ${result.jobs?.length ?? 0} jobs.`);
+		} catch (err) {
+			reviewError = err instanceof Error ? err.message : t('canvas.regenFailed');
+		} finally {
+			reviewBusy = false;
+		}
+	}
+
 	function answerLabel(scope: string): string {
 		if (scope === 'render') return t('agentChat.approveRender');
 		if (scope === 'destructive_replace') return t('agentChat.approveReplace');
@@ -248,6 +353,82 @@
 					result={m.tool_result}
 					phase={toolPhase(m)}
 				/>
+				{#if openReview && reviewSentKey !== reviewIdentity(openReview) && m.id === openReview.messageId}
+					<div class="review-card">
+						<p class="question-text">{t('agentChat.reviewHint')}</p>
+						{#each openReview.items as item, reviewIdx (reviewKey(item))}
+							<section class="review-item">
+								<p class="review-name">{item.name}</p>
+								<textarea
+									class="review-prompt"
+									rows="6"
+									id={reviewIdx === 0 ? 'review-prompt-first' : undefined}
+									value={reviewPrompt(item)}
+									aria-label={t('canvas.prompt')}
+									oninput={(event) =>
+										setReviewPrompt(item, (event.currentTarget as HTMLTextAreaElement).value)}
+								></textarea>
+								{#if (item.images ?? []).length > 0}
+									<div class="review-media">
+										{#each item.images ?? [] as path (path)}
+											{@const href = assetUrl(path)}
+											{#if href}
+												<img src={href} alt={item.name} />
+											{/if}
+										{/each}
+									</div>
+								{/if}
+								{#if (item.audios ?? []).length > 0}
+									<div class="review-audio">
+										{#each item.audios ?? [] as path (path)}
+											{@const href = assetUrl(path)}
+											{#if href}
+												<audio controls src={href}></audio>
+											{/if}
+										{/each}
+									</div>
+								{/if}
+								{#if (item.videos ?? []).length > 0}
+									<div class="review-media">
+										{#each item.videos ?? [] as path (path)}
+											{@const href = assetUrl(path)}
+											{#if href}
+												<!-- svelte-ignore a11y_media_has_caption -->
+												<video controls src={href}></video>
+											{/if}
+										{/each}
+									</div>
+								{/if}
+							</section>
+						{/each}
+						{#if reviewError}
+							<p class="review-error">{reviewError}</p>
+						{/if}
+						<div class="question-options">
+							<button
+								type="button"
+								class="question-option affirmative"
+								disabled={reviewBusy || sessionId == null}
+								onclick={confirmReview}
+							>
+								{t('agentChat.generateNow')}
+							</button>
+							<button
+								type="button"
+								class="question-option"
+								disabled={reviewBusy}
+								onclick={() => {
+									// "Revise" means edit the prompt: put the cursor in the
+									// card's first editable prompt (the composer prefill it
+									// used to type into was a static instruction sentence).
+									document.getElementById('review-prompt-first')?.focus();
+								}}
+							>
+								{t('agentChat.revise')}
+							</button>
+						</div>
+					</div>
+				{/if}
 				{#if m.tool_name === 'ask_user' && lastQuestion && m.id === messages.findLast((x) => x.role === 'tool' && x.tool_name === 'ask_user')?.id}
 					<div class="question-card">
 						{#if lastQuestion.question}
@@ -526,6 +707,67 @@
 		border: 1px solid var(--border);
 		border-left: 3px solid var(--agent, var(--accent));
 		color: var(--text-primary);
+	}
+	.review-card {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		width: 100%;
+		max-height: min(70vh, 720px);
+		overflow: auto;
+		margin: 2px 0 8px;
+		padding: 14px;
+		border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+		border-radius: var(--radius-md);
+		background: var(--bg-elevated);
+	}
+	.review-item {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.review-name {
+		margin: 0;
+		font-size: 12px;
+		font-weight: 650;
+		color: var(--text-secondary);
+	}
+	.review-prompt {
+		width: 100%;
+		box-sizing: border-box;
+		resize: vertical;
+		min-height: 120px;
+		border: 1px solid var(--border);
+		border-radius: 8px;
+		background: var(--bg-surface);
+		color: var(--text-primary);
+		font: inherit;
+		font-size: 13px;
+		line-height: 1.45;
+		padding: 8px 10px;
+	}
+	.review-media {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.review-media img,
+	.review-media video,
+	.review-audio audio {
+		max-width: 100%;
+		max-height: 220px;
+		border-radius: 8px;
+		background: black;
+	}
+	.review-audio {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+	.review-error {
+		margin: 0;
+		color: var(--danger, #c44);
+		font-size: 12px;
 	}
 	.question-card {
 		display: flex;

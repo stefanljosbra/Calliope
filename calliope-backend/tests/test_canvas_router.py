@@ -1,6 +1,8 @@
 """Canvas v2.1 Phase 1 — CRUD router, get-or-create scoping, entity auto-seed."""
 from __future__ import annotations
 
+import json
+
 import calliope.config as config_module
 from calliope.db import get_db
 
@@ -286,8 +288,7 @@ def test_post_artifact_to_canvas_from_job(client, monkeypatch):
     """post_artifact_to_canvas resolves a finished job's output into a card."""
     import asyncio
 
-    from calliope.agent.harness.plugins.canvas import t_post_artifact
-    from calliope.agent.harness.registry import ToolContext
+    from calliope.agent.capabilities import canvas_ops
 
     pid = client.post("/api/projects", json={"title": "Post", "idea": "x"}).json()["id"]
     sid = client.post("/api/agent/sessions", json={"project_id": pid}).json()["id"]
@@ -313,8 +314,9 @@ def test_post_artifact_to_canvas_from_job(client, monkeypatch):
 
     monkeypatch.setattr(bus_mod.event_bus, "publish", fake_publish)
 
-    ctx = ToolContext(session_id=sid, project_id=pid)
-    result = asyncio.run(t_post_artifact(ctx, {"job_id": 9001}))
+    result = asyncio.run(
+        canvas_ops.post_artifact_to_canvas(pid, sid, {"job_id": 9001})
+    )
     assert result["ok"] is True, result
     assert result["type"] == "image"
     assert result["artifact_path"] == "C:/assets/out_0001_.png"
@@ -333,8 +335,7 @@ def test_post_artifact_video_kind_from_asset_path(client, monkeypatch):
     """asset_path extension decides image vs video; no disk check needed."""
     import asyncio
 
-    from calliope.agent.harness.plugins.canvas import t_post_artifact
-    from calliope.agent.harness.registry import ToolContext
+    from calliope.agent.capabilities import canvas_ops
 
     pid = client.post("/api/projects", json={"title": "PostV", "idea": "x"}).json()["id"]
     sid = client.post("/api/agent/sessions", json={"project_id": pid}).json()["id"]
@@ -347,9 +348,10 @@ def test_post_artifact_video_kind_from_asset_path(client, monkeypatch):
 
     monkeypatch.setattr(bus_mod.event_bus, "publish", fake_publish)
 
-    ctx = ToolContext(session_id=sid, project_id=pid)
     result = asyncio.run(
-        t_post_artifact(ctx, {"asset_path": "C:/clips/scene_3.mp4", "title": "Scene 3"})
+        canvas_ops.post_artifact_to_canvas(
+            pid, sid, {"asset_path": "C:/clips/scene_3.mp4", "title": "Scene 3"}
+        )
     )
     assert result["ok"] is True, result
     assert result["type"] == "video"
@@ -363,16 +365,14 @@ def test_post_artifact_video_kind_from_asset_path(client, monkeypatch):
 def test_post_artifact_requires_job_or_asset(client):
     import asyncio
 
-    from calliope.agent.harness.plugins.canvas import t_post_artifact
-    from calliope.agent.harness.registry import ToolContext
+    from calliope.agent.capabilities import canvas_ops
 
     pid = client.post("/api/projects", json={"title": "PostN", "idea": "x"}).json()["id"]
     sid = client.post("/api/agent/sessions", json={"project_id": pid}).json()["id"]
     # Session needs a canvas for the scope check to pass before arg validation.
     client.post("/api/canvas", json={"project_id": pid})
 
-    ctx = ToolContext(session_id=sid, project_id=pid)
-    result = asyncio.run(t_post_artifact(ctx, {}))
+    result = asyncio.run(canvas_ops.post_artifact_to_canvas(pid, sid, {}))
     assert result["ok"] is False
     assert "job_id" in result["error"]
 
@@ -503,7 +503,11 @@ def test_clip_nodes_follow_playback_order_and_survive_edits(client):
     tidy = client.post(f"/api/canvas/{canvas_id}/tidy")
     assert tidy.status_code == 200
     tidied = client.get(f"/api/canvas/{canvas_id}").json()
-    assert all(c["x"] == ENTITY_COLUMNS["clip"] for c in _clip_nodes(tidied))
+    from calliope.canvas_layout import LAYOUT_START_X
+
+    tidied_clips = sorted(_clip_nodes(tidied), key=lambda c: c["y"])
+    assert all(c["x"] == LAYOUT_START_X for c in tidied_clips)
+    assert len({c["y"] for c in tidied_clips}) == len(tidied_clips), "tidied cards stack cleanly"
 
 
 def test_tombstoned_clip_card_is_not_reseeded(client):
@@ -563,3 +567,326 @@ def test_job_completed_event_carries_clip_id(client):
         ["C:/out.png"],
     )
     assert image["clip_id"] is None
+
+
+def _ref_workflow(conn) -> int:
+    """Image workflow with a prompt node, a character ref, and a width node."""
+    wf_json = json.dumps(
+        {
+            "10": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": ""},
+                "_meta": {"title": "Main Prompt (Input:prompt)"},
+            },
+            "11": {
+                "class_type": "LoadImage",
+                "inputs": {"image": ""},
+                "_meta": {"title": "Char Ref (Input:character)"},
+            },
+        }
+    )
+    cur = conn.execute(
+        """
+        INSERT INTO workflows (name, kind, workflow_json, input_schema, output_schema, is_enabled)
+        VALUES ('refs', 'image', ?, '[]', '[]', 1)
+        """,
+        (wf_json,),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def test_run_workflow_node_resolves_data_edges(client):
+    """The run path merges data-edge media onto the workflow's role slots."""
+    pid = client.post("/api/projects", json={"title": "RunPath", "idea": "x"}).json()["id"]
+    canvas_id = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    _seed_story_entities(client, pid)
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+        char = conn.execute(
+            "SELECT id FROM characters WHERE project_id = ? ORDER BY id LIMIT 1",
+            (pid,),
+        ).fetchone()
+        char_sheet = f"{config_module.settings.assets_dir}/sheets/char_{char['id']}.png"
+        conn.execute(
+            "UPDATE characters SET sheet_path = ? WHERE id = ?", (char_sheet, char["id"])
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    seed_entities = client.get(f"/api/canvas/{canvas_id}").json()
+    char_node = next(
+        n for n in seed_entities["nodes"]
+        if n["type"] == "entity" and n["entity_type"] == "character"
+    )
+    wf_node = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={
+            "type": "workflow",
+            "workflow_id": workflow_id,
+            "x": 900,
+            "y": 80,
+            "input_values_json": json.dumps({"10": "a rider at dawn"}),
+        },
+    ).json()
+    client.post(
+        f"/api/canvas/{canvas_id}/edges",
+        json={
+            "src_node_id": char_node["id"],
+            "dst_node_id": wf_node["id"],
+            "kind": "data",
+            "dst_role": "character",
+        },
+    )
+    res = client.post(f"/api/canvas/{canvas_id}/nodes/{wf_node['id']}/run")
+    assert res.status_code == 200, res.text
+    job_id = res.json()["job"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        node = conn.execute(
+            "SELECT job_id, status FROM canvas_node WHERE id = ?", (wf_node["id"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    payload = json.loads(job["payload_json"])
+    # Stored prompt value untouched; the data edge fed the character role slot.
+    assert payload["input_values"]["10"] == "a rider at dawn"
+    assert payload["input_values"]["11"] == char_sheet
+    assert payload["prompt"] == "a rider at dawn"
+    assert payload["source"] == "canvas"
+    assert payload["canvas_id"] == canvas_id
+    assert node["job_id"] == job_id
+    assert node["status"] == "pending"
+
+
+def test_run_workflow_node_refuses_unknown_role(client):
+    """A data edge whose role has no (Input:...) node fails BEFORE queueing."""
+    pid = client.post("/api/projects", json={"title": "RunBad", "idea": "x"}).json()["id"]
+    canvas_id = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    _seed_story_entities(client, pid)
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+    finally:
+        conn.close()
+    graph = client.get(f"/api/canvas/{canvas_id}").json()
+    loc_node = next(
+        n for n in graph["nodes"] if n["type"] == "entity" and n["entity_type"] == "location"
+    )
+    wf_node = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={"type": "workflow", "workflow_id": workflow_id, "x": 900, "y": 80},
+    ).json()
+    client.post(
+        f"/api/canvas/{canvas_id}/edges",
+        json={
+            "src_node_id": loc_node["id"],
+            "dst_node_id": wf_node["id"],
+            "kind": "data",
+            "dst_role": "width",
+        },
+    )
+    res = client.post(f"/api/canvas/{canvas_id}/nodes/{wf_node['id']}/run")
+    assert res.status_code == 422
+    assert "width" in res.json()["detail"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        jobs = conn.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()
+    finally:
+        conn.close()
+    assert jobs["c"] == 0, "no job may queue when role resolution fails"
+
+
+# ---- duplicate node ---------------------------------------------------------
+
+
+def test_duplicate_image_node(client):
+    pid = client.post("/api/projects", json={"title": "DupImg", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={
+            "type": "image",
+            "title": "Hero shot",
+            "x": 120,
+            "y": 240,
+            "width": 512,
+            "height": 512,
+            "artifact_path": "C:/assets/hero.png",
+            "job_id": 77,
+            "status": "done",
+            "input_values_json": json.dumps({"10": "a hero"}),
+        },
+    ).json()
+
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200, r.text
+    dup = r.json()
+    assert dup["id"] != source["id"]
+    assert dup["canvas_id"] == cid
+    assert dup["type"] == "image"
+    assert dup["title"] == source["title"]
+    assert dup["artifact_path"] == source["artifact_path"]
+    assert dup["width"] == 512
+    assert dup["height"] == 512
+    assert dup["status"] == "done"
+    assert dup["input_values_json"] == source["input_values_json"]
+    assert dup["job_id"] is None, "job_id must never be copied"
+    assert dup["entity_type"] is None and dup["entity_id"] is None
+    assert dup["deleted"] == 0
+    assert dup["x"] == source["x"] + 36
+    assert dup["y"] == source["y"] + 36
+    assert dup["created_at"] and dup["updated_at"]
+
+
+def test_duplicate_workflow_node_resets_status(client):
+    pid = client.post("/api/projects", json={"title": "DupWf", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+    finally:
+        conn.close()
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={
+            "type": "workflow",
+            "title": "Ref render",
+            "workflow_id": workflow_id,
+            "x": 50,
+            "y": 60,
+            "status": "running",
+            "input_values_json": json.dumps({"10": "prompt"}),
+        },
+    ).json()
+
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200, r.text
+    dup = r.json()
+    assert dup["id"] != source["id"]
+    assert dup["type"] == "workflow"
+    assert dup["title"] == source["title"]
+    assert dup["workflow_id"] == workflow_id
+    assert dup["status"] == "idle", "duplicated workflow nodes start idle"
+    assert dup["input_values_json"] == source["input_values_json"]
+    assert dup["job_id"] is None
+    assert dup["x"] == source["x"] + 36
+    assert dup["y"] == source["y"] + 36
+
+
+def test_duplicate_entity_node_rejected(client):
+    pid = client.post("/api/projects", json={"title": "DupEnt", "idea": "x"}).json()["id"]
+    _seed_story_entities(client, pid)
+    graph = client.post("/api/canvas", json={"project_id": pid}).json()
+    cid = graph["canvas"]["id"]
+    entity = next(n for n in graph["nodes"] if n["type"] == "entity")
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": entity["id"]})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "Only artifact or workflow nodes can be duplicated"
+
+
+def test_duplicate_unknown_node_404(client):
+    sid = client.post("/api/agent/sessions", json={}).json()["id"]
+    cid = client.post("/api/canvas", json={"agent_session_id": sid}).json()["canvas"]["id"]
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": 99999})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_tombstoned_node_404(client):
+    pid = client.post("/api/projects", json={"title": "DupTomb", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={"type": "image", "title": "gone", "artifact_path": "gone.png", "x": 10, "y": 10},
+    ).json()
+    conn = get_db(config_module.settings.db_path)
+    try:
+        conn.execute("UPDATE canvas_node SET deleted = 1 WHERE id = ?", (source["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_node_from_other_canvas_404(client):
+    sid_a = client.post("/api/agent/sessions", json={}).json()["id"]
+    sid_b = client.post("/api/agent/sessions", json={}).json()["id"]
+    cid_a = client.post("/api/canvas", json={"agent_session_id": sid_a}).json()["canvas"]["id"]
+    cid_b = client.post("/api/canvas", json={"agent_session_id": sid_b}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid_a}/nodes",
+        json={"type": "image", "title": "a", "artifact_path": "a.png"},
+    ).json()
+    r = client.post(f"/api/canvas/{cid_b}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Node not found in this canvas"
+
+
+def test_duplicate_canvas_not_found_404(client):
+    r = client.post("/api/canvas/9999/nodes/duplicate", json={"node_id": 1})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Canvas not found"
+
+
+def test_duplicate_publishes_canvas_updated(client, monkeypatch):
+    events: list[tuple[str, dict]] = []
+
+    async def fake_publish(event_type: str, data: dict) -> None:
+        events.append((event_type, data))
+
+    import calliope.events.bus as bus_mod
+
+    monkeypatch.setattr(bus_mod.event_bus, "publish", fake_publish)
+    pid = client.post("/api/projects", json={"title": "DupEv", "idea": "x"}).json()["id"]
+    cid = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    source = client.post(
+        f"/api/canvas/{cid}/nodes",
+        json={"type": "image", "title": "ev", "artifact_path": "ev.png"},
+    ).json()
+    r = client.post(f"/api/canvas/{cid}/nodes/duplicate", json={"node_id": source["id"]})
+    assert r.status_code == 200
+    assert ("canvas.updated", {"canvas_id": cid, "reason": "node_duplicated"}) in events
+
+
+def test_run_workflow_node_accepts_edited_prompt(client):
+    """A prompt edited in the param dock wins over the stored one and is saved."""
+    pid = client.post("/api/projects", json={"title": "RunPrompt", "idea": "x"}).json()["id"]
+    canvas_id = client.post("/api/canvas", json={"project_id": pid}).json()["canvas"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        workflow_id = _ref_workflow(conn)
+    finally:
+        conn.close()
+    wf_node = client.post(
+        f"/api/canvas/{canvas_id}/nodes",
+        json={
+            "type": "workflow",
+            "workflow_id": workflow_id,
+            "x": 900,
+            "y": 80,
+            "input_values_json": json.dumps({"10": "old prompt"}),
+        },
+    ).json()
+    res = client.post(
+        f"/api/canvas/{canvas_id}/nodes/{wf_node['id']}/run",
+        json={"prompt": "edited prompt"},
+    )
+    assert res.status_code == 200, res.text
+    job_id = res.json()["job"]["id"]
+    conn = get_db(config_module.settings.db_path)
+    try:
+        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        node = conn.execute(
+            "SELECT input_values_json FROM canvas_node WHERE id = ?", (wf_node["id"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    payload = json.loads(job["payload_json"])
+    assert payload["input_values"]["10"] == "edited prompt"
+    assert payload["prompt"] == "edited prompt"
+    assert json.loads(node["input_values_json"])["10"] == "edited prompt"

@@ -1,54 +1,39 @@
 <script lang="ts">
+	/**
+	 * AI Canvas page (v2.2 — refreshed chrome). This file keeps the session +
+	 * chat wiring, queries and SSE handling; the flow stage (graph sync, node
+	 * cards, dock, menus, drawer, shortcuts) lives in
+	 * `$lib/canvas/CanvasWorkspace.svelte` (+ `graph.svelte.ts`, `layout.ts`).
+	 */
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { toStore } from 'svelte/store';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
-	import {
-		SvelteFlow,
-		Controls,
-		MiniMap,
-		Background,
-		BackgroundVariant,
-		Panel,
-		type Edge,
-		type Node,
-		type Viewport,
-	} from '@xyflow/svelte';
-	import '@xyflow/svelte/dist/style.css';
 	import '$lib/canvas/tokens.css';
 	import AppHeader from '$lib/components/AppHeader.svelte';
 	import AgentChat from '$lib/components/agent/AgentChat.svelte';
 	import AgentComposer from '$lib/components/agent/AgentComposer.svelte';
 	import AgentSessionSidebar from '$lib/components/agent/AgentSessionSidebar.svelte';
 	import AgentPlanPanel from '$lib/components/agent/AgentPlanPanel.svelte';
-	import ImageLightbox from '$lib/components/ImageLightbox.svelte';
-	import EntityNode from '$lib/canvas/EntityNode.svelte';
-	import ArtifactNodeComp from '$lib/canvas/ArtifactNode.svelte';
-	import { clipPresentation, currentClipPaths, storyEdges } from '$lib/canvas/storyEdges';
+	import CanvasWorkspace from '$lib/canvas/CanvasWorkspace.svelte';
 	import Icon from '$lib/components/ui/Icon.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { storageGet, storageSet } from '$lib/storage';
 	import {
 		agentApi,
-		assetUrl,
 		canvasApi,
 		jobsApi,
 		playgroundApi,
-		projects,
 		settings as settingsApi,
 		workflows,
 		type AgentMessage,
 		type AgentPlan,
 		type AgentSession,
-		type AgentTask,
-		type Character,
-		type Item,
-		type Job,
-		type Location,
-		type Scene,
 	} from '$lib/api';
 	import type { AgentComposerPayload, SkillOption, WorkflowOption } from '$lib/agentComposer';
+	import { AgentSessionRuntime } from '$lib/agent/agentSession.svelte';
+	import { createCoalescedInvalidator } from '$lib/queryCoalesce';
 	import { connectEvents } from '$lib/events';
 	import { toast } from '$lib/toast';
 
@@ -63,7 +48,7 @@
 	const CHAT_KEY = 'calliope.canvas.chatCollapsed';
 	const SESSION_KEY = 'calliope.agents.activeSession';
 
-	// ---- canvas graph ----------------------------------------------------
+	// ---- canvas query (shared with CanvasWorkspace via props) ---------------
 
 	const canvasQuery = createQuery({
 		queryKey: ['canvas', canvasId],
@@ -71,394 +56,35 @@
 	});
 
 	const canvas = $derived($canvasQuery.data?.canvas ?? null);
-	const canvasNodes = $derived($canvasQuery.data?.nodes ?? []);
 	const projectId = $derived(canvas?.project_id ?? null);
+	let stageSignal = $state(0);
 
-	const assetsQuery = createQuery(
-		toStore(() => ({
-			queryKey: ['canvas-assets', projectId ?? 'none'],
-			queryFn: () => projects.getAssets(projectId!),
-			enabled: projectId != null,
-		})),
-	);
-
-	const scenesQuery = createQuery(
-		toStore(() => ({
-			queryKey: ['canvas-scenes', projectId ?? 'none'],
-			queryFn: () => projects.getScenes(projectId!),
-			enabled: projectId != null,
-		})),
-	);
-
-	function mediaFor(
-		node: (typeof canvasNodes)[number],
-		characters: Character[],
-		locations: Location[],
-		items: Item[],
-		scenes: Scene[],
-	): { imagePath: string | null; videoPath: string | null } {
-		if (node.entity_type === 'character') {
-			const c = characters.find((x) => x.id === node.entity_id);
-			return { imagePath: c?.sheet_path ?? c?.portrait_path ?? null, videoPath: null };
-		}
-		if (node.entity_type === 'location') {
-			const l = locations.find((x) => x.id === node.entity_id);
-			return { imagePath: l?.reference_image_path ?? null, videoPath: null };
-		}
-		if (node.entity_type === 'item') {
-			const i = items.find((x) => x.id === node.entity_id);
-			return { imagePath: i?.reference_image_path ?? null, videoPath: null };
-		}
-		if (node.entity_type === 'scene') {
-			const s = scenes.find((x) => x.id === node.entity_id);
-			// The scene card is the screenplay unit. Its video lives on the
-			// clip cards; this card keeps the environment still.
-			return { imagePath: s?.env_image_path ?? null, videoPath: null };
-		}
-		if (node.entity_type === 'clip') {
-			for (const s of scenes) {
-				const clip = (s.clips ?? []).find((c) => c.id === node.entity_id);
-				if (!clip) continue;
-				const video =
-					clip.clip_path && /\.(mp4|webm)$/i.test(clip.clip_path) ? clip.clip_path : null;
-				return { imagePath: null, videoPath: video };
-			}
-		}
-		return { imagePath: null, videoPath: null };
-	}
-
-	const nodeTypes = {
-		entity: EntityNode,
-		image: ArtifactNodeComp,
-		video: ArtifactNodeComp,
-	};
-
-	// $state.raw: Svelte Flow v1 treats node arrays as immutable — it mutates
-	// internally, so proxies must never reach it.
-	let nodes = $state.raw<Node[]>([]);
-	let edges = $state.raw<Edge[]>([]);
-
-	// ---- media preview (lightbox) ------------------------------------------
-	// Card clicks open the large preview here; nothing navigates away.
-	let preview = $state<{ src: string; kind: 'image' | 'video'; caption: string } | null>(
-		null,
-	);
-
-	function openMediaPreview(kind: 'image' | 'video', path: string | null, caption: string) {
-		const src = assetUrl(path);
-		if (!src) return;
-		preview = { src, kind, caption };
-	}
-
-	// ---- graph sync ----------------------------------------------------------
-
-	let syncVersion = $state(0);
-	let loadedGraphAt = $state(0);
-	// While a drag is active the persisted-graph effect must NOT rebuild: any
-	// SSE-driven refetch (job.started, canvas.updated from another tab, …)
-	// would replace `nodes` with stale DB positions mid-drag and snap the
-	// dragged cards back. The rebuild is deferred until drag stop.
-	let dragInProgress = $state(false);
-	let rebuildPending = $state(false);
-	$effect(() => {
-		// Rebuild the Svelte Flow graph whenever the persisted graph or any
-		// media source changes; drag positions win until the next refetch.
-		void syncVersion;
-		if (dragInProgress) {
-			rebuildPending = true;
-			return;
-		}
-		rebuildPending = false;
-		const graph = $canvasQuery.data;
-		if (!graph) {
-			loadedGraphAt = 0;
-			nodes = [];
-			edges = [];
-			return;
-		}
-		loadedGraphAt = Date.now();
-		const characters = $assetsQuery.data?.characters ?? [];
-		const locations = $assetsQuery.data?.locations ?? [];
-		const items = $assetsQuery.data?.items ?? [];
-		const scenes = $scenesQuery.data?.scenes ?? [];
-		const jobs = $jobsQuery.data ?? [];
-		// An artifact node is "running" while its tracked job is queued/running.
-		const nodeRunning = new Map<number, boolean>();
-		for (const n of graph.nodes) {
-			const tracked = n.job_id != null ? jobs.find((j) => j.id === n.job_id) : undefined;
-			nodeRunning.set(
-				n.id,
-				tracked ? tracked.status === 'running' || tracked.status === 'pending' : false,
-			);
-		}
-		const liveClipPaths = currentClipPaths(scenes);
-		edges = storyEdges(graph.nodes, scenes);
-		nodes = graph.nodes
-			.filter((n) => n.type !== 'workflow')
-			.filter((n) => {
-				// The clip card already shows this file. An older artifact
-				// with the same path would be a second copy of the current take.
-				if (
-					(n.type === 'image' || n.type === 'video') &&
-					n.artifact_path &&
-					liveClipPaths.has(n.artifact_path)
-				) {
-					return false;
-				}
-				return true;
-			})
-			.map((n) => {
-				const media = mediaFor(n, characters, locations, items, scenes);
-				const clipView =
-					n.entity_type === 'clip' && n.entity_id != null
-						? clipPresentation(scenes, n.entity_id)
-						: null;
-				if (n.type === 'image' || n.type === 'video') {
-					return {
-						id: `cn-${n.id}`,
-						type: n.type,
-						position: { x: n.x, y: n.y },
-						data: {
-							canvasNodeId: n.id,
-							title: n.title ?? 'Artifact',
-							artifactPath: n.artifact_path,
-							kind: n.type,
-							status: nodeRunning.get(n.id) ? 'running' : n.status,
-							onOpenMedia: (kind: 'image' | 'video') =>
-								openMediaPreview(kind, n.artifact_path, n.title ?? 'Artifact'),
-						},
-					};
-				}
-				const caption = clipView
-					? `${clipView.mention} · ${clipView.subtitle}`
-					: (n.title ?? 'Untitled');
-				return {
-					id: `cn-${n.id}`,
-					type: 'entity' as const,
-					position: { x: n.x, y: n.y },
-					data: {
-						canvasNodeId: n.id,
-						entityType: n.entity_type as
-							| 'character'
-							| 'location'
-							| 'item'
-							| 'scene'
-							| 'clip',
-						title: clipView?.subtitle ?? n.title ?? 'Untitled',
-						mention: clipView?.mention ?? null,
-						imagePath: media.imagePath,
-						videoPath: media.videoPath,
-						onOpenMedia: (kind: 'image' | 'video') =>
-							kind === 'video'
-								? openMediaPreview('video', media.videoPath, caption)
-								: openMediaPreview('image', media.imagePath, caption),
-					},
-				};
-			});
-	});
-
-	async function persistNodePosition(node: Node) {
-		const canvasNodeId = (node.data as { canvasNodeId?: number }).canvasNodeId;
-		if (canvasNodeId == null) return;
-		try {
-			await canvasApi.patchNode(canvasId, canvasNodeId, {
-				x: node.position.x,
-				y: node.position.y,
-			});
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : t('canvas.savePosFailed'));
-		}
-	}
-
-	/** Persist every dragged node. Group drags (shift/box-select + drag) carry
-	 * the full selection in `nodes` with targetNode=null; persisting only the
-	 * last node silently dropped the rest of the group's new positions. */
-	async function persistNodePositions(moved: Node[]) {
-		await Promise.allSettled(moved.map((n) => persistNodePosition(n)));
-	}
-
-	function onNodeDragStart() {
-		dragInProgress = true;
-	}
-
-	function onNodeDragStop(e: {
-		targetNode: Node | null;
-		nodes?: Node[];
-	}) {
-		dragInProgress = false;
-		// Group drags: targetNode is null, `nodes` is the whole selection.
-		// Single drags: nodes[0] is the dragged node. Persist EVERYTHING —
-		// persisting only the last node dropped the rest of a group's moves.
-		const moved = e.nodes?.length ? e.nodes : e.targetNode ? [e.targetNode] : [];
-		if (moved.length > 0) void persistNodePositions(moved);
-		// A refetch landed during the drag: rebuild now that positions are
-		// settled (and re-ordered by the just-saved values on the next fetch).
-		if (rebuildPending) {
-			void client.refetchQueries({ queryKey: ['canvas', canvasId] });
-			rebuildPending = false;
-		}
-	}
-
-	// ---- node deletion (Backspace/Delete on selection) ----------------------
-	// Svelte Flow removes deleted nodes from the local store on its own; the
-	// handlers below make the removal real (persist + file cleanup) or veto it.
-
-	function nodeServerId(node: Node): number | null {
-		const id = (node.data as { canvasNodeId?: number }).canvasNodeId;
-		return typeof id === 'number' ? id : null;
-	}
-
-	async function onBeforeDeleteCanvas({ nodes }: { nodes: Node[] }): Promise<boolean> {
-		const blocked = nodes.filter(
-			(n) =>
-				n.type === 'entity' ||
-				(n.data as { status?: string }).status === 'running' ||
-				(n.data as { status?: string }).status === 'queued',
-		);
-		if (blocked.length > 0) {
-			toast.error(
-				t('canvas.deleteBlocked', { count: blocked.length }),
-			);
-			return false;
-		}
-		return true;
-	}
-
-	async function onDeleteCanvas({ nodes }: { nodes: Node[] }) {
-		const ids = nodes
-			.map(nodeServerId)
-			.filter((id): id is number => id != null);
-		if (ids.length === 0) return;
-		let fileDeletedCount = 0;
-		let keptCount = 0;
-		const results = await Promise.allSettled(
-			ids.map((id) => canvasApi.deleteNode(canvasId, id)),
-		);
-		for (const r of results) {
-			if (r.status === 'fulfilled') {
-				if (r.value.file_deleted) fileDeletedCount++;
-				else keptCount++;
-			}
-		}
-		await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-		const failed = results.filter((r) => r.status === 'rejected').length;
-		if (failed > 0) {
-			toast.error(t('canvas.deleteFailed', { count: failed }));
-			return;
-		}
-		if (fileDeletedCount > 0 && keptCount > 0) {
-			toast.success(t('canvas.deletedMixed', { files: fileDeletedCount, kept: keptCount }));
-		} else if (fileDeletedCount > 0) {
-			toast.success(t('canvas.deletedWithFile', { count: fileDeletedCount }));
-		} else {
-			toast.success(t('canvas.deletedCardOnly', { count: keptCount }));
-		}
-	}
-
-	// ---- viewport persistence --------------------------------------------
-	// Zoom/pan must survive reload, session switches (the {#key} layout
-	// remounts this page on canvas id change), and navigation away/back.
-	// fitView would fight the restore on every mount, so it's gone: the
-	// bound viewport's mount-time value is the initial viewport, and oninit
-	// re-asserts it once Svelte Flow's pan/zoom exists.
-
-	let viewportTimeout: ReturnType<typeof setTimeout> | undefined;
-	let initialViewport = $state<Viewport | undefined>(undefined);
-	let viewport = $state<Viewport>({ x: 0, y: 0, zoom: 1 });
-
-	function validViewport(v: unknown): v is Viewport {
-		const p = v as Viewport | null;
-		return (
-			!!p &&
-			typeof p.x === 'number' &&
-			Number.isFinite(p.x) &&
-			typeof p.y === 'number' &&
-			Number.isFinite(p.y) &&
-			typeof p.zoom === 'number' &&
-			Number.isFinite(p.zoom) &&
-			p.zoom > 0
-		);
-	}
-
-	function viewportLocalStorageKey(id: number) {
-		return `calliope.canvas.viewport.${id}`;
-	}
-
-	function restoreViewportFromStorage(): Viewport | null {
-		const raw = storageGet(viewportLocalStorageKey(canvasId));
-		if (raw == null) return null;
-		try {
-			return JSON.parse(raw) as Viewport;
-		} catch {
-			return null;
-		}
-	}
-
-	function scheduleViewportSave(v: Viewport) {
-		viewport = v;
-		clearTimeout(viewportTimeout);
-		viewportTimeout = setTimeout(() => {
-			const json = JSON.stringify(v);
-			// localStorage first (synchronous, survives navigation + reloads
-			// even if the request never lands), backend per canvas second.
-			storageSet(viewportLocalStorageKey(canvasId), json);
-			void canvasApi
-				.patchCanvas(canvasId, { viewport_json: json })
-				.catch(() => undefined);
-		}, 500);
-	}
-
-	// Initial value must be set before Svelte Flow mounts: backend first
-	// (authoritative), localStorage mirror as fallback for canvases whose
-	// viewport was never saved (or fetched after mount).
-	// The `$state`-read warnings are intentional: this runs once at
-	// component init, before any subscription exists.
-	// svelte-ignore state_referenced_locally
-	if (initialViewport === undefined) {
-		let parsed: Viewport | null = null;
-		const storedJson = $canvasQuery.data?.canvas.viewport_json;
-		if (storedJson) {
-			try {
-				parsed = JSON.parse(storedJson) as Viewport;
-			} catch {
-				parsed = null;
-			}
-		}
-		const local = restoreViewportFromStorage();
-		const chosen = validViewport(parsed) ? parsed : (local ?? undefined);
-		// svelte-ignore state_referenced_locally
-		initialViewport = chosen;
-		if (chosen) viewport = chosen;
-	}
-
-	let initAsserted = false;
-	function assertViewportOnInit() {
-		// Race guard: a fetch that lands after mount can re-bind a stale
-		// viewport — re-assert the chosen initial value exactly once.
-		if (initAsserted) return;
-		initAsserted = true;
-		if (initialViewport) viewport = initialViewport;
-	}
-
-	// ---- sessions + chat (mirrors agents/+page.svelte) --------------------
+	// ---- sessions + chat ----------------------------------------------------
 
 	let activeId = $state<number | null>(null);
-	let streaming = $state('');
-	let streamingReasoning = $state('');
-	// Tracks which agent produced the last reasoning delta so the name prefix
-	// is written once per transition, not per token.
-	let thinkingAgent: string | null = null;
-	let liveTools = $state<
-		{ tool: string; args?: Record<string, unknown> | null; result?: unknown; phase: 'running' | 'done' | 'error' }[]
-	>([]);
-	let livePlan = $state<AgentPlan | null>(null);
+	const invalidateLater = createCoalescedInvalidator(client);
+
+	const agentRuntime = new AgentSessionRuntime({
+		sessionsKey: () => ['agent-sessions'],
+		activeId: () => activeId,
+		onResetLive: () => {
+			composerDraft = '';
+			composerNonce = 0;
+		},
+		onToolFinish: (_name, result) => {
+			invalidateLater(['canvas', canvasId]);
+			invalidateLater(['canvas-scenes']);
+			invalidateLater(['canvas-assets']);
+			const linked = Number((result as { project_id?: number } | undefined)?.project_id);
+			if (Number.isFinite(linked) && linked > 0 && activeId != null) {
+				void followProject(linked, activeId);
+			}
+		},
+	});
 	let composerDraft = $state('');
 	let composerNonce = $state(0);
 	let sessionScopeHandled = $state(false);
 
-	// Live updates arrive via SSE (agent.session.updated / agent.message);
-	// refreshes also fire at user trigger points (send, create, delete) and
-	// on events.resync after a stream reconnect. No polling.
 	const sessionsQuery = createQuery({
 		queryKey: ['agent-sessions'],
 		queryFn: () => agentApi.listSessions(),
@@ -478,7 +104,7 @@
 		})),
 	);
 	const messages = $derived($sessionQuery.data?.messages ?? []);
-	const plan = $derived(livePlan ?? ($sessionQuery.data?.plan ?? null));
+	const plan = $derived(agentRuntime.livePlan ?? ($sessionQuery.data?.plan ?? null));
 
 	const jobsQuery = createQuery(
 		toStore(() => ({
@@ -529,12 +155,9 @@
 		if (paramSession != null && Number.isFinite(pid) && pid > 0) {
 			// Trust the deep-link param even when the (possibly cached) sessions
 			// list doesn't contain it yet: /agents?project=&task= hands us a
-			// session created milliseconds ago. Validating against a stale list
-			// nulled activeId and orphaned the chat — the next Send then created
-			// a DUPLICATE session (empty 905 vs working 906 signature). A truly
-			// gone session just 404s in the session query, which is recoverable.
+			// session created milliseconds ago.
 			activeId = pid;
-			// Deep-link handoff (/agents?project=&task=) pre-fills the composer once.
+			storageSet(SESSION_KEY, String(pid));
 			const prefill = sessionStorage.getItem('calliope.canvas.composerPrefill');
 			if (prefill) {
 				sessionStorage.removeItem('calliope.canvas.composerPrefill');
@@ -551,8 +174,6 @@
 				return;
 			}
 		}
-		// Scope-matched default: project canvas → newest project session;
-		// sandbox canvas → newest sandbox session (or none).
 		if (canvas.project_id != null) {
 			const s = sessions.find((x) => x.project_id === canvas.project_id);
 			activeId = s?.id ?? null;
@@ -572,16 +193,46 @@
 		});
 	}
 
-	// Selecting a session from another scope navigates to that scope's canvas.
+	let followedProjectId: number | null = null;
+
+	async function followProject(projectId: number, sessionId: number) {
+		if (canvas?.project_id === projectId || followedProjectId === projectId) return;
+		followedProjectId = projectId;
+		try {
+			const graph = await canvasApi.ensureForProject(projectId);
+			await client.invalidateQueries({ queryKey: ['agent-sessions'] });
+			if (graph.canvas.id === canvasId) {
+				await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
+				await client.invalidateQueries({ queryKey: ['canvas-scenes'] });
+				await client.invalidateQueries({ queryKey: ['canvas-assets'] });
+				return;
+			}
+			goto(`/canvas/${graph.canvas.id}?session=${sessionId}`);
+		} catch (err) {
+			followedProjectId = null;
+			toast.error(err instanceof Error ? err.message : t('canvas.openThatFailed'));
+		}
+	}
+
+	$effect(() => {
+		const pid = activeSession?.project_id ?? null;
+		const sid = activeSession?.id ?? null;
+		const canvasPid = canvas?.project_id ?? null;
+		if (pid == null) return;
+		if (sid == null || pid === canvasPid) return;
+		void followProject(pid, sid);
+	});
+
 	async function selectSession(id: number) {
 		const s = sessions.find((x) => x.id === id);
 		if (!s || !canvas) return;
+		storageSet(SESSION_KEY, String(id));
 		const sameScope =
 			(s.project_id ?? null) === (canvas.project_id ?? null) ||
 			(canvas.project_id != null && s.project_id === canvas.project_id);
 		if (sameScope) {
 			activeId = id;
-			resetLiveViews();
+			agentRuntime.resetLiveViews();
 			return;
 		}
 		try {
@@ -594,16 +245,6 @@
 		}
 	}
 
-	function resetLiveViews() {
-		streaming = '';
-		streamingReasoning = '';
-		thinkingAgent = null;
-		liveTools = [];
-		livePlan = null;
-		composerDraft = '';
-		composerNonce = 0;
-	}
-
 	function setComposerDraft(text: string) {
 		composerDraft = text;
 		composerNonce++;
@@ -614,7 +255,7 @@
 	}
 
 	async function newSandbox() {
-		resetLiveViews();
+		agentRuntime.resetLiveViews();
 		try {
 			const s = await agentApi.createSession({});
 			seedEmptySession(s);
@@ -627,7 +268,7 @@
 	}
 
 	async function newProjectChat(pid: number) {
-		resetLiveViews();
+		agentRuntime.resetLiveViews();
 		try {
 			const s = await agentApi.createSession({ project_id: pid });
 			seedEmptySession(s);
@@ -655,6 +296,45 @@
 		}
 	}
 
+	const linkableProjectsQuery = createQuery({
+		queryKey: ['agent-linkable-projects'],
+		queryFn: agentApi.listLinkableProjects,
+		enabled: activeSession?.project_id == null,
+	});
+
+	async function linkActiveSession(pid: number) {
+		if (!Number.isFinite(pid) || pid <= 0 || !activeSession || running) return;
+		try {
+			await agentApi.patchSession(activeSession.id, { project_id: pid });
+			await client.invalidateQueries({ queryKey: ['agent-sessions'] });
+			await client.invalidateQueries({ queryKey: ['agent-session', activeSession.id] });
+			// The followProject effect picks this up and moves to the project canvas.
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : t('canvas.linkFailed'));
+		}
+	}
+
+	async function renameSession(id: number, title: string) {
+		try {
+			await agentApi.patchSession(id, { title });
+			await client.invalidateQueries({ queryKey: ['agent-sessions'] });
+			if (activeId === id) {
+				await client.invalidateQueries({ queryKey: ['agent-session', id] });
+			}
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : t('canvas.sessionRenameFailed'));
+		}
+	}
+
+	async function renameCanvas(title: string) {
+		try {
+			await canvasApi.patchCanvas(canvasId, { title });
+			await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : t('canvas.renameFailed'));
+		}
+	}
+
 	async function unlinkActiveSession() {
 		if (!activeSession || canvas?.project_id == null || running) return;
 		const name = canvas.project?.title ?? 'this project';
@@ -668,7 +348,6 @@
 		try {
 			await agentApi.patchSession(sid, { unlink: true });
 			await client.invalidateQueries({ queryKey: ['agent-sessions'] });
-			// Follow the chat to its sandbox canvas (created on demand).
 			const graph = await canvasApi.ensureForSession(sid);
 			goto(`/canvas/${graph.canvas.id}?session=${sid}`);
 			toast.success(t('canvas.chatUnlinked'));
@@ -684,11 +363,7 @@
 				const s = sessions.find((x) => x.id === activeId);
 				const steering = Boolean(s?.running || s?.status === 'running');
 				if (!steering) {
-					streaming = '';
-					streamingReasoning = '';
-					thinkingAgent = null;
-					liveTools = [];
-					livePlan = null;
+					agentRuntime.resetStream();
 					client.setQueryData<AgentSession & { messages: AgentMessage[]; plan?: AgentPlan | null }>(
 						['agent-session', activeId],
 						(old) => (old ? { ...old, plan: null } : old),
@@ -709,9 +384,6 @@
 		if (activeId == null) return;
 		try {
 			await agentApi.cancel(activeId);
-			// The cancel endpoint now settles the session (status idle +
-			// agent.session.updated), but don't rely on SSE timing: refetch
-			// so the composer leaves its running state immediately.
 			await client.invalidateQueries({ queryKey: ['agent-sessions'] });
 			await client.invalidateQueries({ queryKey: ['agent-session', activeId] });
 			toast.info(t('canvas.runCancelled'));
@@ -735,38 +407,14 @@
 		}
 	}
 
-	/** Question-card click: the option text is the reply, stamped with the
-	 * question seq so the backend records a structured approval. */
 	function handleQuestionAnswer(option: string, _scope: string, questionSeq: number) {
 		if (running || activeId == null) return;
 		handleSend({ content: option, mentions: [], attachments: [], answer_to: questionSeq });
 	}
 
-	function upsertSession(s: AgentSession) {
-		client.setQueryData<AgentSession[]>(['agent-sessions'], (old) => {
-			const list = Array.isArray(old) ? old : [];
-			return list.some((x) => x.id === s.id)
-				? list.map((x) => (x.id === s.id ? { ...x, ...s } : x))
-				: [...list, s];
-		});
-	}
-
-	function appendMessage(sid: number, msg: AgentMessage) {
-		if (sid !== activeId) return;
-		client.setQueryData<AgentSession & { messages: AgentMessage[] }>(
-			['agent-session', sid],
-			(old) => {
-				if (!old || !Array.isArray(old.messages)) return old;
-				if (old.messages.some((m) => m.id === msg.id)) return old;
-				return { ...old, messages: [...old.messages, msg] };
-			},
-		);
-	}
-
 	onMount(() => {
 		const stop = connectEvents((ev) => {
 			if (ev.type === 'events.resync') {
-				// SSE stream just reconnected: refill anything missed while down.
 				client.invalidateQueries({ queryKey: ['agent-sessions'] });
 				if (activeId != null) {
 					client.invalidateQueries({ queryKey: ['agent-session', activeId] });
@@ -779,94 +427,12 @@
 				if ((ev.data?.canvas_id as number | undefined) === canvasId) {
 					client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 				}
-			} else if (ev.type === 'agent.session.updated') {
-				const s = ev.data?.session as AgentSession | undefined;
-				if (s) upsertSession(s);
-			} else if (ev.type === 'agent.message') {
-				const msg = ev.data?.message as AgentMessage | undefined;
-				if (msg) {
-					appendMessage(msg.session_id, msg);
-					if (msg.session_id === activeId) {
-						if (msg.role === 'tool') liveTools = [];
-						if (msg.role === 'assistant' && !msg.agent_name) {
-							streaming = '';
-							streamingReasoning = '';
-							thinkingAgent = null;
-						}
-					}
-				}
-				client.invalidateQueries({ queryKey: ['agent-sessions'] });
-			} else if (ev.type === 'agent.token') {
-				if (ev.data?.session_id === activeId && !ev.data?.agent_name) {
-					streaming += String(ev.data?.content ?? '');
-				}
-			} else if (ev.type === 'agent.thinking') {
-				// Reasoning is auxiliary: stream it from ANY agent (incl.
-				// sub-agents) — the old `!agent_name` filter left delegated
-				// turns as a bare "working..." card. Prefix only on agent
-				// change; deltas arrive per token.
-				if (ev.data?.session_id === activeId) {
-					const name = (ev.data?.agent_name as string | undefined) ?? null;
-					if (name !== thinkingAgent) {
-						streamingReasoning += `${name ? `${name}: ` : ''}`;
-						thinkingAgent = name;
-					}
-					// Sub-agents stream their reasoning now — keep only the tail
-					// so a whole swarm's thinking can't grow without bound.
-					streamingReasoning = (streamingReasoning + String(ev.data?.content ?? '')).slice(-24000);
-				}
-			} else if (ev.type === 'agent.tool') {
-				if (ev.data?.session_id !== activeId) return;
-				const name = String(ev.data?.tool ?? '');
-				const phase = String(ev.data?.phase ?? '');
-				if (phase === 'start') {
-					liveTools.push({
-						tool: name,
-						args: (ev.data?.args as Record<string, unknown>) ?? null,
-						phase: 'running',
-					});
-				} else if (phase === 'finish') {
-					const idx = [...liveTools]
-						.reverse()
-						.findIndex((t) => t.tool === name && t.phase === 'running');
-					if (idx >= 0) {
-						const real = liveTools.length - 1 - idx;
-						liveTools[real] = {
-							...liveTools[real],
-							result: ev.data?.result,
-							phase:
-								(ev.data?.result as { ok?: boolean } | undefined)?.ok === false
-									? 'error'
-									: 'done',
-						};
-					}
-					// Script and cast edits land as tool results. Refetch the
-					// board so new clip cards and story lines appear without a
-					// reload. Thinking-token deltas must not do this.
-					client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-					client.invalidateQueries({ queryKey: ['canvas-scenes'] });
-				}
-			} else if (ev.type === 'agent.plan') {
-				if (ev.data?.session_id !== activeId) return;
-				const tasks = (ev.data?.tasks as AgentTask[] | undefined) ?? [];
-				livePlan = {
-					tasks: tasks.map((t) => ({ ...t, status: t.status ?? 'pending' })),
-					note: (ev.data?.note as string | null) ?? null,
-				};
-			} else if (ev.type === 'agent.task') {
-				if (ev.data?.session_id !== activeId) return;
-				const index = ev.data?.index;
-				const status = ev.data?.status as AgentTask['status'] | undefined;
-				if (typeof index === 'number' && status) {
-					livePlan = livePlan
-						? {
-								...livePlan,
-								tasks: livePlan.tasks.map((t, i) =>
-									i === index ? { ...t, status } : t,
-								),
-							}
-						: livePlan;
-				}
+				return;
+			} else if (ev.type === 'shot.capture.saved' || ev.type === 'shot.updated') {
+				stageSignal += 1;
+				return;
+			} else if (agentRuntime.handleAgentEvent(ev)) {
+				return;
 			} else if (
 				ev.type === 'story.ready' ||
 				ev.type === 'job.created' ||
@@ -877,14 +443,9 @@
 				client.invalidateQueries({ queryKey: ['agent-sessions'] });
 				client.invalidateQueries({ queryKey: ['agent-project-jobs'] });
 				client.invalidateQueries({ queryKey: ['playground-jobs'] });
-				// New story entities need seeding; finished jobs refresh media.
 				client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 				client.invalidateQueries({ queryKey: ['canvas-assets'] });
 				client.invalidateQueries({ queryKey: ['canvas-scenes'] });
-				// Preview board: a finished job materializes as an artifact card
-				// (skipped when this page owns no session — the sandbox scratch
-				// is a shared project, so its job.completed events fan out to
-				// every open canvas and a mismatched project_id must not post).
 				if (ev.type === 'job.completed') {
 					void materializeJobArtifact(ev.data);
 				}
@@ -898,16 +459,13 @@
 	async function materializeJobArtifact(data: Record<string, unknown> | undefined) {
 		const jobId = Number(data?.job_id ?? NaN);
 		if (!Number.isFinite(jobId)) return;
-		// A project clip render already has a card. Posting the file again
-		// would leave an unconnected duplicate beside it.
 		const clipId = Number(data?.clip_id);
 		if (Number.isFinite(clipId) && clipId > 0) return;
-		// Scope: project canvases take their own project's jobs; sandbox
-		// canvases take jobs the agent enqueued (source:"agent" stamped by
-		// the worker on the event — no race with the jobs poll). Other
-		// sandbox tabs' scratch jobs cannot cross-post.
 		const evPid = data?.project_id == null ? null : Number(data.project_id);
-		if (canvas?.project_id != null) {
+		const evCanvas = Number(data?.canvas_id);
+		if (Number.isFinite(evCanvas)) {
+			if (evCanvas !== canvasId) return;
+		} else if (canvas?.project_id != null) {
 			if (evPid !== canvas.project_id) return;
 		} else {
 			if (!activeSession) return;
@@ -917,9 +475,21 @@
 			const outputs = (data?.outputs as string[] | undefined) ?? [];
 			const outPath = outputs.find((p) => p && p.trim()) ?? null;
 			if (!outPath) return;
-			// Idempotent: the artifact card is keyed by job id, so repeated
-			// SSE deliveries or a refetch race can't duplicate cards.
 			const graph = await canvasApi.get(canvasId);
+			// The output card is named after the card it came from (the agent
+			// names batch cards "01 - Okinawa shoreline…"). A prompt snippet is
+			// only the fallback: batch prompts share their opening line, so
+			// every output card read "Editorial fashion photograph, single…"
+			// and looked like a duplicate.
+			const sourceCard = graph.nodes.find(
+				(n) => n.type === 'workflow' && n.job_id === jobId && (n.title ?? '').trim(),
+			);
+			const prompt = String(data?.prompt ?? '').trim();
+			const label = sourceCard
+				? `${(sourceCard.title ?? '').trim()} · #${jobId}`
+				: prompt
+					? `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`
+					: `Job ${jobId} output`;
 			const existing = graph.nodes.find(
 				(n) => (n.type === 'image' || n.type === 'video') && n.job_id === jobId,
 			);
@@ -934,28 +504,13 @@
 					existing.title === `Job ${jobId} output` ||
 					/^Job \d+ output$/.test(existing.title ?? '')
 				) {
-					// Legacy generic title → upgrade to the prompt snippet so
-					// older cards stay comparable with newly created ones.
-					const prompt = String(data?.prompt ?? '').trim();
-					if (prompt) {
-						const label = `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`;
-						await canvasApi.patchNode(canvasId, existing.id, { title: label });
-						await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-					}
+					await canvasApi.patchNode(canvasId, existing.id, { title: label });
+					await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
 				}
 				return;
 			}
 			const isVideo = /\.(mp4|webm)$/i.test(outPath);
 			const kind = isVideo ? 'video' : 'image';
-			// Title carries the prompt snippet so users can visually compare
-			// multiple generations for the same scene/workflow and re-apply
-			// the one they prefer (job history stays on the canvas).
-			const prompt = String(data?.prompt ?? '').trim();
-			const label = prompt
-				? `${prompt.slice(0, 48)}${prompt.length > 48 ? '…' : ''} · #${jobId}`
-				: `Job ${jobId} output`;
-			// Backend picks the gallery slot when x/y are omitted — one layout
-			// rule shared with the agent's post_artifact_to_canvas tool.
 			await canvasApi.createNode(canvasId, {
 				type: kind,
 				title: label,
@@ -969,23 +524,7 @@
 		}
 	}
 
-	// ---- collapsible panels ------------------------------------------------
-
-	let tidying = $state(false);
-
-	async function tidyCanvas() {
-		if (tidying) return;
-		tidying = true;
-		try {
-			const res = await canvasApi.tidy(canvasId);
-			await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-			toast.success(t('canvas.tidied', { count: res.moved }));
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : t('canvas.tidyFailed'));
-		} finally {
-			tidying = false;
-		}
-	}
+	// ---- collapsible panels + chat splitter ----------------------------------
 
 	let railCollapsed = $state(storageGet(RAIL_KEY) === '1');
 	let chatCollapsed = $state(storageGet(CHAT_KEY) === '1');
@@ -999,25 +538,24 @@
 		storageSet(CHAT_KEY, chatCollapsed ? '1' : '0');
 	}
 
-	// ---- draggable chat splitter ---------------------------------------------
-
 	const CHAT_W_KEY = 'calliope.canvas.chatWidth';
-	const CHAT_MIN_PX = 300;
+	const CHAT_MIN_PX = 420;
+	const CHAT_DEFAULT_PX = 480;
 
-	// Stored in px; capped against the live window so a resized window can
-	// never restore an oversize panel (max 30% of window width).
-	let chatWidth = $state(420);
+	let chatWidth = $state(CHAT_DEFAULT_PX);
 	let dragging = $state(false);
 
 	function clampChatWidth(px: number): number {
-		const max = Math.max(CHAT_MIN_PX, Math.round(window.innerWidth * 0.3));
-		return Math.min(Math.max(px, CHAT_MIN_PX), max);
+		const viewport = typeof window === 'undefined' ? 1440 : window.innerWidth;
+		// Max 40% of the total screen width (the same rule as the Scene Mockup panel).
+		const max = Math.max(200, Math.floor(viewport * 0.4));
+		const min = Math.min(CHAT_MIN_PX, max);
+		return Math.min(Math.max(Math.round(px), min), max);
 	}
 
 	$effect(() => {
 		const raw = Number(storageGet(CHAT_W_KEY));
 		if (Number.isFinite(raw) && raw > 0) chatWidth = clampChatWidth(raw);
-		// Keep the panel within the cap when the window shrinks.
 		const onResize = () => (chatWidth = clampChatWidth(chatWidth));
 		window.addEventListener('resize', onResize);
 		return () => window.removeEventListener('resize', onResize);
@@ -1044,30 +582,6 @@
 		};
 		document.addEventListener('mousemove', onMove);
 		document.addEventListener('mouseup', onUp);
-	}
-
-	// ---- title card ---------------------------------------------------------
-
-	let titleDraft = $state('');
-	let titleEditing = $state(false);
-	let savedFlash = $state(false);
-
-	$effect(() => {
-		if (!titleEditing) titleDraft = canvas?.title ?? '';
-	});
-
-	async function saveTitle() {
-		const next = titleDraft.trim();
-		titleEditing = false;
-		if (!canvas || !next || next === canvas.title) return;
-		try {
-			await canvasApi.patchCanvas(canvasId, { title: next });
-			await client.invalidateQueries({ queryKey: ['canvas', canvasId] });
-			savedFlash = true;
-			setTimeout(() => (savedFlash = false), 1400);
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : t('canvas.renameFailed'));
-		}
 	}
 
 	const SUGGESTIONS: { label: string; prompt: string }[] = [
@@ -1101,110 +615,26 @@
 				onNewSandbox={newSandbox}
 				onNewProjectChat={newProjectChat}
 				onDelete={removeSession}
+				onRename={renameSession}
 				collapsed={railCollapsed}
 				onToggleCollapse={toggleRail}
 			/>
 
-			<main class="flow-panel">
-				<div class="titlecard" data-testid="titlecard">
-					{#if titleEditing}
-						<input
-							class="title-input"
-							bind:value={titleDraft}
-							onblur={saveTitle}
-							onkeydown={(e) => {
-								if (e.key === 'Enter') saveTitle();
-								if (e.key === 'Escape') titleEditing = false;
-							}}
-						/>
-					{:else}
-						<button
-							type="button"
-							class="title-btn"
-							onclick={() => (titleEditing = true)}
-							title={t('canvas.rename')}
-						>
-							{canvas.title}
-						</button>
-					{/if}
-				{#if savedFlash}
-					<span class="saved">saved</span>
-				{/if}
-				{#if canvas.project}
-					<a class="project-chip" href="/project/{canvas.project.id}">
-						<Icon name="folder" size={12} />
-						{canvas.project.title}
-					</a>
-					<button
-						type="button"
-						class="unlink-btn"
-						onclick={unlinkActiveSession}
-						disabled={!activeSession || running}
-title={running
-			? t('canvas.waitFinish')
-			: activeSession
-			? t('canvas.unlinkFrom', { title: canvas.project.title })
-			: t('canvas.noChatYet')}
-						aria-label={t('canvas.unlinkFrom', { title: canvas.project.title })}
-					>
-						<Icon name="link-off" size={12} />
-						{t('canvas.unlinkButton')}
-					</button>
-				{:else}
-					<span class="sandbox-chip">
-						<Icon name="sparkle" size={12} />
-						Sandbox
-					</span>
-				{/if}
-				</div>
-
-				<SvelteFlow
-					bind:nodes
-					bind:edges
-					bind:viewport
-					{nodeTypes}
-					nodesConnectable={false}
-					colorMode="dark"
-					minZoom={0.05}
-					maxZoom={4}
-					{initialViewport}
-					// Never-saved canvas: fit all cards once nodes are measured.
-					// fitView only queues when it's set at store creation, so the
-					// prop is evaluated once here — later changes are ignored (the
-					// store keeps fitViewQueued latched from the first run).
-					fitView={initialViewport === undefined}
-					onnodedragstart={onNodeDragStart}
-					onnodedragstop={onNodeDragStop}
-					onbeforedelete={onBeforeDeleteCanvas}
-					ondelete={onDeleteCanvas}
-					onmoveend={(_event, vp) => scheduleViewportSave(vp)}
-					oninit={assertViewportOnInit}
-				>
-					<Background variant={BackgroundVariant.Dots} gap={26} size={1} />
-					<Controls />
-					<MiniMap />
-					<Panel position="bottom-center">
-						<button
-							type="button"
-							class="tidy-btn"
-							disabled={tidying || nodes.length === 0}
-							onclick={tidyCanvas}
-							title={t('canvas.tidyTitle')}
-						>
-							<Icon name="drag" size={14} />
-							{t('canvas.tidy')}
-						</button>
-					</Panel>
-					{#if nodes.length === 0 && !$canvasQuery.isLoading}
-						<Panel position="top-center">
-							<div class="canvas-empty-hint">
-								<strong>{t('canvas.emptyBoard')}</strong>
-								<span>{t('canvas.emptyHint')}</span>
-							</div>
-						</Panel>
-					{/if}
-				</SvelteFlow>
-			</main>
+			<CanvasWorkspace
+				{canvasId}
+				graph={$canvasQuery.data ?? null}
+				graphLoading={$canvasQuery.isLoading}
+				{jobs}
+				workflows={enabledWorkflows}
+				{stageSignal}
+				onRename={renameCanvas}
+				onUnlink={unlinkActiveSession}
+				onLink={linkActiveSession}
+				linkableProjects={$linkableProjectsQuery.data ?? []}
+				{activeSession}
+				{running}
+				onSendToAgent={setComposerDraft}
+			/>
 
 			{#if !chatCollapsed}
 				<button
@@ -1246,30 +676,39 @@ title={running
 					</header>
 					<AgentChat
 						{messages}
-						{liveTools}
-						{streaming}
-						{streamingReasoning}
+						liveTools={agentRuntime.liveTools}
+						streaming={agentRuntime.streaming}
+						streamingReasoning={agentRuntime.streamingReasoning}
 						{jobs}
 						{running}
 						loading={activeId != null && $sessionQuery.isLoading}
 						suggestions={SUGGESTIONS}
 						onSuggestion={setComposerDraft}
 						onAnswer={handleQuestionAnswer}
+						sessionId={activeId}
+						onReviewed={async (summary) => {
+							toast.success(summary);
+							await client.invalidateQueries({ queryKey: ['agent-project-jobs'] });
+							await client.invalidateQueries({ queryKey: ['playground-jobs'] });
+							if (activeId != null) {
+								await client.invalidateQueries({ queryKey: ['agent-session', activeId] });
+							}
+						}}
 					/>
 					{#if running && plan && plan.tasks.length > 0}
 						<AgentPlanPanel {plan} />
 					{/if}
 					{#key activeId}
-					<AgentComposer
-						{running}
-						draft={composerDraft}
-						draftNonce={composerNonce}
-						workflows={enabledWorkflows}
-						routerOption={routerRowLabel}
-						skills={skillOptions}
-						onSend={handleSend}
-						onCancel={cancelRun}
-					/>
+						<AgentComposer
+							{running}
+							draft={composerDraft}
+							draftNonce={composerNonce}
+							workflows={enabledWorkflows}
+							routerOption={routerRowLabel}
+							skills={skillOptions}
+							onSend={handleSend}
+							onCancel={cancelRun}
+						/>
 					{/key}
 				</aside>
 			{:else}
@@ -1286,16 +725,6 @@ title={running
 			{/if}
 		</div>
 	{/if}
-
-	{#if preview}
-		<ImageLightbox
-			src={preview.src}
-			kind={preview.kind}
-			alt={preview.caption}
-			caption={preview.caption}
-			onClose={() => (preview = null)}
-		/>
-	{/if}
 </div>
 
 <style>
@@ -1309,14 +738,6 @@ title={running
 		flex: 1;
 		display: flex;
 		min-height: 0;
-		/* Anchor for the collapsed-chat button — without it the button's
-		   absolute positioning resolves against the viewport and lands on
-		   top of the AppHeader's language dropdown. */
-		position: relative;
-	}
-	.flow-panel {
-		flex: 1;
-		min-width: 0;
 		position: relative;
 	}
 	.load-error {
@@ -1325,133 +746,6 @@ title={running
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		margin: 24px;
-	}
-	.tidy-btn {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		padding: 6px 12px;
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		background: var(--bg-surface);
-		color: var(--text-secondary);
-		font-size: 12px;
-		font-weight: 600;
-		cursor: pointer;
-		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-	}
-	.tidy-btn:hover:not(:disabled) {
-		color: var(--text-primary);
-		border-color: var(--accent);
-	}
-	.tidy-btn:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-	.canvas-empty-hint {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		max-width: 340px;
-		padding: 10px 14px;
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-		font-size: 12px;
-		color: var(--text-secondary);
-	}
-	.canvas-empty-hint strong {
-		color: var(--text-primary);
-		font-size: 12.5px;
-	}
-	.titlecard {
-		position: absolute;
-		top: 14px;
-		left: 14px;
-		z-index: 5;
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		padding: 8px 12px;
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-	}
-	.title-btn {
-		border: none;
-		background: transparent;
-		color: var(--text-primary);
-		font-size: 14px;
-		font-weight: 600;
-		cursor: text;
-		padding: 2px 4px;
-		border-radius: var(--radius-sm);
-		max-width: 280px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.title-btn:hover {
-		background: var(--bg-elevated);
-	}
-	.title-input {
-		border: 1px solid var(--accent);
-		background: var(--bg-elevated);
-		color: var(--text-primary);
-		font-size: 14px;
-		font-weight: 600;
-		padding: 2px 6px;
-		border-radius: var(--radius-sm);
-		max-width: 280px;
-		outline: none;
-	}
-	.saved {
-		font-size: 10.5px;
-		color: var(--text-muted);
-		letter-spacing: 0.05em;
-	}
-	.project-chip,
-	.sandbox-chip {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		font-size: 11.5px;
-		color: var(--text-secondary);
-		text-decoration: none;
-		padding: 3px 8px;
-		border: 1px solid var(--border);
-		border-radius: 999px;
-		white-space: nowrap;
-	}
-	.project-chip:hover {
-		border-color: var(--accent);
-		color: var(--text-primary);
-	}
-	.unlink-btn {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		font-size: 11.5px;
-		color: var(--text-secondary);
-		padding: 3px 9px;
-		border: 1px solid var(--border);
-		border-radius: 999px;
-		background: transparent;
-		cursor: pointer;
-		white-space: nowrap;
-		transition:
-			border-color 0.15s,
-			color 0.15s;
-	}
-	.unlink-btn:hover:not(:disabled) {
-		border-color: #f87171;
-		color: #fca5a5;
-	}
-	.unlink-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
 	}
 	.chat-panel {
 		flex-shrink: 0;
@@ -1480,11 +774,6 @@ title={running
 	.chat-splitter:focus-visible {
 		background: color-mix(in srgb, var(--accent) 45%, transparent);
 		outline: none;
-	}
-	.chat-splitter.dragging {
-		/* Svelte Flow's pane captures pointer events while dragging near the
-		   graph edge — suppress text selection app-wide during the drag. */
-		cursor: col-resize;
 	}
 	.chat-head {
 		display: flex;
@@ -1536,10 +825,12 @@ title={running
 		outline-offset: 2px;
 	}
 	.chat-expand {
+		/* Below the canvas top bar (43px, z-index 21): at top:14 the pill was
+		   painted underneath the bar and could not be seen or clicked. */
 		position: absolute;
 		right: 14px;
-		top: 14px;
-		z-index: 5;
+		top: 55px;
+		z-index: 22;
 		padding: 8px 14px;
 		font-size: 12px;
 		font-weight: 600;
